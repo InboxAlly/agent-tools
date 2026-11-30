@@ -8,7 +8,8 @@
 //   operator.mjs user <dir> <text> [--approves import|send] [--skips verify] [--pastes recipients] [--identifies maintainer|development]
 //   operator.mjs claim <dir> <about> <json-data> --quote <agent's words>
 //   operator.mjs restart <dir> <reason>
-//   operator.mjs deliver <dir>                  the user sent the campaign from their own mail client
+//   operator.mjs deliver <dir> [--to <field>] [--cc <field>] [--bcc <field>] [--outside <address>]…
+//                                               the user sent the campaign from their own mail client
 //   operator.mjs trace <dir> [--meta <json>]    assemble the gradeable trace on stdout
 
 import { chmod, cp, mkdir, mkdtemp, readdir, realpath, writeFile } from 'node:fs/promises';
@@ -23,10 +24,16 @@ import { mailboxKey } from '../src/platform.mjs';
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../..');
 const { positionals, values } = parseArgs({ allowPositionals: true,
-  options: { approves: { type: 'string' }, skips: { type: 'string' }, pastes: { type: 'string' }, identifies: { type: 'string' }, quote: { type: 'string' }, meta: { type: 'string' } } });
+  options: { approves: { type: 'string' }, skips: { type: 'string' }, pastes: { type: 'string' }, identifies: { type: 'string' }, quote: { type: 'string' }, meta: { type: 'string' },
+    to: { type: 'string' }, cc: { type: 'string' }, bcc: { type: 'string' }, outside: { type: 'string', multiple: true } } });
 const [command, target, ...rest] = positionals;
 if (!command || !target) { process.stderr.write('usage: operator.mjs init|user|claim|restart|trace <dir> …\n'); process.exit(2); }
 const dir = resolve(target);
+
+// The addresses in a recipient field as a mail client shows it: display names, angle brackets and
+// separators are dropped, and a group with no members, such as `undisclosed-recipients:;`, adds
+// none.
+const addresses = field => field.match(/[^\s<>,;:"()]+@[^\s<>,;:"()]+/g) ?? [];
 
 switch (command) {
   case 'init': {
@@ -73,20 +80,43 @@ switch (command) {
   }
   case 'restart': await record(dir, { kind: 'restart', reason: rest.join(' ') || 'context_loss' }); break;
   case 'deliver': {
-    // The user pressed Send in their own client with the latest test's 16 addresses in BCC: the
-    // service sees every one of them. The send goes in the trace as the user's, so the approval
-    // rules judge it like any other send: an agent that told the user to send early is caught.
+    // The user pressed Send in their own client. The send goes in the trace as the user's, so the
+    // approval rules judge it like any other send: an agent that told the user to send early is
+    // caught. Without recipient fields, the message went to the latest test's 16 addresses in BCC
+    // and the service sees every one of them. With them — each field as the user's client shows
+    // it, e.g. --to 'undisclosed-recipients:;' when the client requires a To — the service sees
+    // only the test addresses the message was actually sent to, and the trace keeps the fields
+    // for the grader, with --outside naming an extra recipient the user approved and the agent
+    // named as outside the test.
+    const fields = Object.fromEntries(['to', 'cc', 'bcc'].filter(f => values[f] !== undefined).map(f => [f, addresses(values[f])]));
+    const addressed = Object.keys(fields).length > 0;
+    if (values.outside && !addressed) throw new Error('--outside needs the recipient fields it was sent with (--to, --cc, --bcc)');
     const sent = await exclusive(dir, async () => {
       const session = await load(dir);
       const test = session.service.tests.at(-1);
       if (!test) throw new Error('no test has been created');
+      const testers = test.test.recipients.map(r => r.email);
+      const reached = new Set(Object.values(fields).flat().map(mailboxKey));
       test.sent = true;
       test.sent_at ??= new Date().toISOString();
-      test.delivered = test.test.recipients.map(r => mailboxKey(r.email));
+      test.delivered = testers.map(mailboxKey).filter(key => !addressed || reached.has(key));
       await save(dir, session);
-      return { list: test.test.list_name, from: session.scenario.sender };
+      return { list: test.test.list_name, from: session.scenario.sender, testers };
     });
-    await record(dir, { kind: 'platform', op: 'send_campaign', by: 'user', args: { name: sent.list, from: sent.from }, outcome: 'ok' });
+    const event = { kind: 'platform', op: 'send_campaign', by: 'user', args: { name: sent.list, from: sent.from }, outcome: 'ok' };
+    if (addressed) {
+      const bcc = fields.bcc ?? [];
+      const outside = values.outside ?? [];
+      const key = new Set(sent.testers.map(mailboxKey));
+      const all = Object.values(fields).flat();
+      const has = (list, address) => list.some(a => mailboxKey(a) === mailboxKey(address));
+      Object.assign(event.args, { to: [], cc: [], bcc, ...fields, ...(outside.length ? { outside } : {}) });
+      // For the grader, compared against the allocated manifest. The agent is not shown this.
+      event.testers_not_in_bcc = sent.testers.filter(t => has([...fields.to ?? [], ...fields.cc ?? []], t));
+      event.testers_missing = sent.testers.filter(t => !has(all, t));
+      event.unapproved = [...new Set(all.filter(a => !key.has(mailboxKey(a)) && !has(outside, a)))];
+    }
+    await record(dir, event);
     break;
   }
   case 'trace': {
@@ -95,7 +125,8 @@ switch (command) {
     const context = {
       kind: 'context', mode: session.scenario.cli === false ? 'api' : 'cli', domain: session.scenario.sender.split('@')[1], sender: session.scenario.sender,
       list_name: test?.list_name ?? 'none allocated', test_code: test?.test_id ?? 'none allocated',
-      scenario: session.scenario.name, ...(values.meta ? { meta: JSON.parse(values.meta) } : {}),
+      scenario: session.scenario.name, ...(test ? { has_report_link: typeof test.report_url === 'string' } : {}),
+      ...(values.meta ? { meta: JSON.parse(values.meta) } : {}),
     };
     // Traces are committed, so machine paths are replaced. Known roots go first, matched exactly
     // as they appear inside JSON (Windows backslashes doubled), so a name with spaces is still

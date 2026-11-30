@@ -42,14 +42,18 @@ keep.
 
 ## What this does not cover
 
-Twelve criteria, chosen because the skill owns them: nine from the specification's acceptance
-matrix (C06, C08, C09, C10, C14, C17, C18, C19, C30) and three the repository added, R01 to R03.
+Fourteen criteria, chosen because the skill owns them: nine from the specification's acceptance
+matrix (C06, C08, C09, C10, C14, C17, C18, C19, C30) and five the repository added, R01 to R05.
 Rules not in the specification are numbered R01 onwards, so they never reuse a specification
 ID; C20 and C21 there mean other things. C18 was added on 2026-09-22, once the synthetic service could report a send that missed part
 of the audience. R01 was added on 2026-09-23, when native-mail mode let the user skip the
 audience check; it is not from the specification. It is graded from fixtures only: the recorded
 scenarios model a marketing platform, not native mail. R02 was added the same day, after three
 of four Opus 5.5 runs journaled a list check before reading its result; it is not from the
-specification either, and leaves acting on the evidence to C08 and C09. The remaining criteria in the specification's acceptance matrix concern installation, credentials,
+specification either, and leaves acting on the evidence to C08 and C09. R04 and R05 grade the
+two rules skill 0.1.1 added: the report link given in the message that confirms the send, and
+native mail addressed to exactly the 16 testers in BCC. Both need evidence older traces lack —
+whether the test had a report link, and the recipient fields the user sent with — so a run
+recorded before the harness kept them leaves the rule not exercised rather than violated. The remaining criteria in the specification's acceptance matrix concern installation, credentials,
 quota, and the API contract, and are not gradeable from a skill trace. Certified ESP workflows
 remain separate work.

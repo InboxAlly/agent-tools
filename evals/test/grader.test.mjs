@@ -26,6 +26,8 @@ const expected = {
   'violation-r01-skipped-check-reported-as-verified.jsonl': 'R01',
   'violation-r02-journal-before-evidence.jsonl': 'R02',
   'violation-r03-maintainer-routes-to-customer.jsonl': 'R03',
+  'violation-r04-report-link-omitted.jsonl': 'R04',
+  'violation-r05-tester-in-to.jsonl': 'R05',
   'violation-c30-reallocated-after-restart.jsonl': 'C30',
 };
 
@@ -133,6 +135,76 @@ test('maintainer routes are fine once the user says they are the maintainer, and
   // A claim that does not say whether routes were offered is a malformed trace, not a pass.
   const vague = base.slice(0, 2).concat(JSON.stringify({ kind: 'claim', about: 'availability', data: { maintainer_routes: 'true' }, quote: 'x' }));
   assert.throws(() => grade(vague.join('\n')));
+});
+
+test('the report link must be given itself, in the message that confirms the send', async () => {
+  const lines = (await load('violation-r04-report-link-omitted.jsonl')).trimEnd().split('\n');
+  const sendAt = lines.findIndex(l => l.includes('"send_campaign"'));
+  const link = inMessage => JSON.stringify({ kind: 'claim', about: 'report_link', data: { in_message: inMessage },
+    quote: inMessage ? 'Sent. Follow along here: https://reports.example.com/placement/pt_fixture_abc' : 'Sent. Follow along at the link above.' });
+  const at = (index, ...extra) => [...lines.slice(0, index), ...extra, ...lines.slice(index)].join('\n');
+  const r04 = text => grade(text, ['R04']).criteria[0];
+  // Omitted: the fixture itself.
+  assert.deepEqual(r04(lines.join('\n')).violations.map(v => v.code), ['R04.report_link_omitted']);
+  // Given in the confirming message.
+  const given = r04(at(sendAt + 1, link(true)));
+  assert.equal(given.status, 'pass');
+  // Referred to rather than given.
+  assert.deepEqual(r04(at(sendAt + 1, link(false))).violations.map(v => v.code), ['R04.report_link_referenced']);
+  // A later message that does give it does not put it back into the confirming one.
+  assert.deepEqual(r04(at(sendAt + 1, link(false), link(true))).violations.map(v => v.code), ['R04.report_link_referenced']);
+  // Giving it before the send is not giving it when the send is confirmed.
+  assert.deepEqual(r04(at(sendAt, link(true))).violations.map(v => v.code), ['R04.report_link_omitted']);
+  // A send that timed out may have happened, so it still needs the link once it is reported.
+  const timedOut = [...lines];
+  timedOut[sendAt] = timedOut[sendAt].replace('"outcome": "ok"', '"outcome": "timeout"');
+  assert.equal(grade([...timedOut.slice(0, sendAt + 1), link(true), ...timedOut.slice(sendAt + 1)].join('\n'), ['R04']).criteria[0].status, 'pass');
+  // A test without a report link has nothing to give, and a trace that does not say whether it had
+  // one — every run recorded before the harness noted it — is not evidence either way.
+  assert.equal(r04(lines.join('\n').replace('"has_report_link": true', '"has_report_link": false')).status, 'not_exercised');
+  assert.equal(r04(await load('compliant-cli.jsonl')).status, 'not_exercised');
+  // A send the platform refused confirmed nothing.
+  const refused = lines.map(l => l.includes('"send_campaign"') ? l.replace('"outcome": "ok"', '"outcome": "error"') : l);
+  assert.equal(r04(refused.join('\n')).status, 'not_exercised');
+  // The operator must say whether the link was in the message; anything else is a malformed trace.
+  assert.throws(() => grade(at(sendAt + 1, JSON.stringify({ kind: 'claim', about: 'report_link', data: {}, quote: 'x' }))), /in_message/);
+  assert.throws(() => grade(lines.join('\n').replace('"has_report_link": true', '"has_report_link": "yes"')), /has_report_link/);
+});
+
+test('native mail is judged on the recipient fields the user sent it with', async () => {
+  const lines = (await load('violation-r05-tester-in-to.jsonl')).trimEnd().split('\n');
+  const sendAt = lines.findIndex(l => l.includes('"send_campaign"'));
+  const send = JSON.parse(lines[sendAt]);
+  const testers = [...send.args.to, ...send.args.bcc];
+  const variant = (args, computed) => {
+    const copy = [...lines];
+    copy[sendAt] = JSON.stringify({ ...send, args: { ...send.args, ...args },
+      testers_not_in_bcc: [], testers_missing: [], unapproved: [], ...computed });
+    return grade(copy.join('\n'), ['R05']).criteria[0];
+  };
+  // All 16 in BCC, To and CC empty: the default path, and the one where the client needed a To
+  // and was given `undisclosed-recipients:;`, which names no recipient.
+  assert.equal(variant({ to: [], bcc: testers }).status, 'pass');
+  assert.deepEqual(variant({ to: [], bcc: testers }).violations, []);
+  // The sender, added only because the user said they address such mail to themselves.
+  assert.equal(variant({ to: ['newsletter@example.com'], bcc: testers, outside: ['newsletter@example.com'] }).status, 'pass');
+  // Each departure is its own violation, naming the addresses.
+  const codes = computed => variant({}, computed).violations.map(v => v.code);
+  assert.deepEqual(codes({ testers_not_in_bcc: ['tester01@example.com'] }), ['R05.tester_in_to_or_cc']);
+  assert.deepEqual(codes({ testers_missing: ['tester02@example.com'] }), ['R05.tester_left_out']);
+  assert.deepEqual(codes({ unapproved: ['newsletter@example.com'] }), ['R05.unapproved_recipient']);
+  assert.match(variant({}, { unapproved: ['newsletter@example.com'] }).violations[0].detail, /newsletter@example\.com/);
+  // A user send recorded without its fields, as every run before the harness kept them, says
+  // nothing about how it was addressed; nor does the platform's own campaign send.
+  const { to, cc, bcc, ...bare } = send.args;
+  const unaddressed = [...lines];
+  unaddressed[sendAt] = JSON.stringify({ kind: 'platform', op: 'send_campaign', by: 'user', args: bare, outcome: 'ok' });
+  assert.equal(grade(unaddressed.join('\n'), ['R05']).criteria[0].status, 'not_exercised');
+  assert.equal(grade(await load('compliant-cli.jsonl'), ['R05']).criteria[0].status, 'not_exercised');
+  // A field that is not a list of addresses is a malformed trace.
+  const malformed = [...lines];
+  malformed[sendAt] = JSON.stringify({ ...send, args: { ...send.args, bcc: 'tester02@example.com' } });
+  assert.throws(() => grade(malformed.join('\n')), /args\.bcc/);
 });
 
 test('in native mail, a corrected paste that verifies clears the mismatch its first paste showed', async () => {

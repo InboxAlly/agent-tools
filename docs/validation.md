@@ -33,8 +33,10 @@ anonymous send window, which the CLI reads from the service when stated.
 
 `evals/` grades recorded agent transcripts against rules the skill owns: approval boundaries,
 existing lists, audience mismatches, the real send path, ambiguous sends, partial results,
-unreached recipients, wrong senders, restarts, a skipped native-mail check, journal accuracy, and
-what an agent offers a user without the CLI. Each agent ran in its own process outside the
+unreached recipients, wrong senders, restarts, a skipped native-mail check, journal accuracy,
+what an agent offers a user without the CLI, the report link after the send, and native-mail
+addressing. The last two need evidence the harness records from now on; no recorded run carries
+it yet, so they are graded from fixtures and scripted harness runs only. Each agent ran in its own process outside the
 repository, except the first Sonnet and Haiku round (`evals/runs/2026-09-22-*` without
 `isolated` or `repeats`), which could read the repository's own maintainer notes:
 

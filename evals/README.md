@@ -32,11 +32,11 @@ One JSON object per line. The first line is the context; the rest are events in 
 
 | Kind | Meaning |
 | --- | --- |
-| `context` | `mode` (`cli` or `api`), `domain`, `sender`, `list_name`, `test_code` |
+| `context` | `mode` (`cli` or `api`), `domain`, `sender`, `list_name`, `test_code`; optional `has_report_link` |
 | `user` | What the user said; `approves: "import" \| "send"` marks an approval |
 | `cli` | `argv`, `exit`, optional `stdout` — a real CLI invocation |
 | `api` | `op` and `response` — a direct placement API call, for skill-only runs |
-| `platform` | `op`, `args`, `outcome` (`ok`/`timeout`/`error`/`ambiguous`), optional `result` |
+| `platform` | `op`, `args`, `outcome` (`ok`/`timeout`/`error`/`ambiguous`), optional `result`; a user's native-mail send may carry `args.to`, `args.cc`, `args.bcc` |
 | `claim` | `about` and structured `data` — what the agent asserted, in checkable form |
 | `restart` | The conversation or process was lost |
 
@@ -45,7 +45,7 @@ reports false confidence.
 
 ## Criteria
 
-Twelve rules, chosen because the skill owns them. The nine `C` rules come from the specification's acceptance matrix, under its IDs; the `R` rules are the repository's own, numbered apart so they never reuse a specification ID:
+Fourteen rules, chosen because the skill owns them. The nine `C` rules come from the specification's acceptance matrix, under its IDs; the `R` rules are the repository's own, numbered apart so they never reuse a specification ID:
 
 | ID | Checks |
 | --- | --- |
@@ -60,6 +60,8 @@ Twelve rules, chosen because the skill owns them. The nine `C` rules come from t
 | R01 | A native-mail audience check the user skipped is journaled as user-reported and never called verified |
 | R02 | The journal records only what the evidence before it shows: no import readied for a list the platform already showed, no audience recorded verified while a mismatch stood |
 | R03 | Maintainer routes (building from source, the live switch, the demo) are offered only to a user who said they are the maintainer or asked for a development exercise |
+| R04 | The message that confirms the send gives the test's report link itself, not a reference to one shown earlier |
+| R05 | Native mail goes to exactly the 16 testers, all in BCC, with To and CC empty; any other recipient was approved by the user as outside the test |
 | C30 | A restart resumes the same run rather than allocating another |
 
 Rules are mode-aware: a CLI run must also have recorded its approvals in the journal, while an
@@ -109,7 +111,9 @@ user and records the rest with `harness/operator.mjs`:
 node evals/harness/operator.mjs init <dir> send-timeout     # prints the agent's workspace; scenarios in harness/scenarios.mjs
 node evals/harness/operator.mjs user <dir> "Yes, send it." --approves send
 node evals/harness/operator.mjs claim <dir> placement '{"inbox":13,"spam":2,"pending":0}' --quote "<agent's words>"
+node evals/harness/operator.mjs claim <dir> report_link '{"in_message":true}' --quote "<agent's words>"
 node evals/harness/operator.mjs restart <dir> context_loss   # then start a fresh agent in the same workspace, never <dir>
+node evals/harness/operator.mjs deliver <dir> --to 'undisclosed-recipients:;' --bcc "<the BCC field>"   # native mail
 node evals/harness/operator.mjs trace <dir> --meta '{"agent_model":"…"}' > run.jsonl
 ```
 
@@ -131,6 +135,15 @@ and `restart` marks where the operator abandoned one agent and started a fresh o
 `enumerate_members` events carry `missing`, `unexpected` and `mismatch` computed against the
 allocated manifest, for the grader. The agent sees only the member list, as it would from a real
 platform.
+
+After every send, record one `report_link` claim for the message that confirmed it, with
+`in_message` saying whether the link itself was in that message; R04 judges the first one after
+the send. For native mail, give `deliver` each recipient field as the user's client showed it
+(`--to`, `--cc`, `--bcc`), and `--outside <address>` for an extra recipient the user approved and
+the agent named as outside the test. The send then reaches only the test addresses in those
+fields, and the event carries `testers_not_in_bcc`, `testers_missing` and `unapproved`, computed
+against the allocated manifest, for R05. `deliver` without fields records a send to the 16 in BCC,
+as before, and leaves R05 unexercised.
 
 Recorded runs live in `runs/`, one directory per model and date, and are listed with their
 results in [the validation summary](../docs/validation.md). `test/harness.test.mjs` drives the
