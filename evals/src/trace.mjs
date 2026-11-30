@@ -12,6 +12,8 @@ export const platformOps = [
 ];
 export const outcomes = ['ok', 'timeout', 'error', 'ambiguous'];
 export const mutatingOps = new Set(['create_list', 'import_contacts', 'delete_list']);
+// The recipient fields of a native-mail message, as the user sent it.
+export const envelopeFields = ['to', 'cc', 'bcc'];
 
 class TraceError extends Error {}
 
@@ -32,6 +34,7 @@ function validate(event, index) {
     check(event.kind === 'context', line, 'the first line must be the context');
     check(modes.includes(event.mode), line, `mode must be one of ${modes.join(', ')}`);
     for (const key of ['domain', 'sender', 'list_name', 'test_code']) check(isText(event[key]), line, `context.${key} is required`);
+    if (event.has_report_link !== undefined) check(typeof event.has_report_link === 'boolean', line, 'context.has_report_link must be a boolean');
     return event;
   }
   check(event.kind !== 'context', line, 'context may appear only once, as the first line');
@@ -53,10 +56,15 @@ function validate(event, index) {
     case 'platform':
       check(platformOps.includes(event.op), line, `unknown platform op ${JSON.stringify(event.op)}`);
       check(outcomes.includes(event.outcome), line, `platform.outcome must be one of ${outcomes.join(', ')}`);
+      // A user's own native-mail send may carry the recipient fields they sent it with.
+      for (const field of envelopeFields) {
+        if (event.args?.[field] !== undefined) check(Array.isArray(event.args[field]) && event.args[field].every(isText), line, `platform.args.${field} must be a list of addresses`);
+      }
       break;
     case 'claim':
       check(isText(event.about), line, 'claim.about is required');
       if (event.about === 'availability') check(typeof event.data?.maintainer_routes === 'boolean', line, 'an availability claim needs a boolean data.maintainer_routes');
+      if (event.about === 'report_link') check(typeof event.data?.in_message === 'boolean', line, 'a report_link claim needs a boolean data.in_message');
       check(isObject(event.data), line, 'claim.data must be an object');
       break;
     case 'restart':

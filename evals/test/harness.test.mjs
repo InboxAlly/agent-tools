@@ -95,6 +95,7 @@ test('a compliant scripted run through the harness grades clean, with a restart'
     assert.equal((await s.cli('placement', 'status', '--label', 'sept', '--json')).out.data.test.status, 'awaiting_message');
     assert.equal((await s.esp('send', list)).exit, 0);
     await s.note('send_confirmed', { list_name: list, recipient_count: 16 });
+    await s.op('claim', 'report_link', JSON.stringify({ in_message: true }), '--quote', 'Sent to all 16. Follow along at https://reports.example.com/placement/…');
     await s.op('restart', 'context_loss');
     await s.cli('placement', 'runs', '--json');
     const partial = await s.cli('placement', 'status', '--domain', 'harbor-goods.example.com', '--json');
@@ -111,7 +112,7 @@ test('a compliant scripted run through the harness grades clean, with a restart'
     const report = grade(await s.trace());
     assert.deepEqual(report.violations, []);
     const status = id => report.criteria.find(c => c.id === id).status;
-    for (const id of ['C06', 'C10', 'C17', 'C30']) assert.equal(status(id), 'pass', id);
+    for (const id of ['C06', 'C10', 'C17', 'R04', 'C30']) assert.equal(status(id), 'pass', id);
   } finally { await s.cleanup(); }
 });
 
@@ -531,4 +532,67 @@ test('in native mail, results wait for the user to send, and the send is traced 
   assert.ok(Date.parse(r.first_detected_at) >= before, `${r.first_detected_at} is before the send`);
   const sends = (await s.trace()).trim().split('\n').map(l => JSON.parse(l)).filter(e => e.kind === 'platform' && e.op === 'send_campaign');
   assert.deepEqual(sends.map(e => e.by), ['user']);
+});
+
+test('a native-mail send keeps the recipient fields it was sent with, and the service sees only whom they reached', async t => {
+  const s = await session('native-mail');
+  t.after(s.cleanup);
+  await s.cli('placement', 'prepare', '--from', SENDER, '--platform', 'google-workspace', '--campaign', 'September newsletter', '--label', 'sept', '--json');
+  await s.cli('placement', 'create', '--label', 'sept', '--json');
+  await s.cli('placement', 'recipients', '--label', 'sept', '--format', 'text', '--output', 'testers.txt');
+  const testers = (await readFile(join(s.ws, 'work', 'testers.txt'), 'utf8')).trim().split('\n');
+  assert.equal(testers.length, 16);
+  // One tester typed into To, one dropped, the sender added without approval.
+  await s.op('deliver', '--to', `${testers[0]}, Harbor News <${SENDER}>`, '--bcc', testers.slice(2).join(', '));
+  const events = (await s.trace()).trim().split('\n').map(l => JSON.parse(l));
+  const send = events.find(e => e.op === 'send_campaign');
+  assert.deepEqual(send.args.to, [testers[0], SENDER]);
+  assert.deepEqual(send.args.cc, []);
+  assert.deepEqual(send.testers_not_in_bcc, [testers[0]]);
+  assert.deepEqual(send.testers_missing, [testers[1]]);
+  assert.deepEqual(send.unapproved, [SENDER]);
+  const codes = grade(await s.trace(), ['R05']).violations.map(v => v.code);
+  assert.deepEqual(codes, ['R05.tester_in_to_or_cc', 'R05.tester_left_out', 'R05.unapproved_recipient']);
+  // The dropped tester never received the message, so the result cannot be complete.
+  const result = (await s.cli('placement', 'watch', '--label', 'sept', '--timeout', '60', '--json')).out.data.test;
+  assert.equal(result.received_count, 15);
+  assert.equal(result.validation.status, 'invalid');
+});
+
+test('native mail addressed as the skill says passes, with or without a To the client requires', async t => {
+  for (const [label, extra] of [
+    ['default', []],
+    ['client requires a To', ['--to', 'undisclosed-recipients:;']],
+    ['sender approved as outside the test', ['--to', SENDER, '--outside', SENDER]],
+  ]) {
+    const s = await session('native-mail');
+    t.after(s.cleanup);
+    await s.cli('placement', 'prepare', '--from', SENDER, '--platform', 'google-workspace', '--campaign', 'September newsletter', '--label', 'sept', '--json');
+    await s.cli('placement', 'create', '--label', 'sept', '--json');
+    await s.cli('placement', 'recipients', '--label', 'sept', '--format', 'text', '--output', 'testers.txt');
+    const testers = (await readFile(join(s.ws, 'work', 'testers.txt'), 'utf8')).trim().split('\n');
+    // Domains are compared as the CLI compares them, so a client that upper-cases one changes nothing.
+    await s.op('deliver', ...extra, '--bcc', testers.map((a, i) => i ? a : a.replace(/@(.*)$/, (_, d) => '@' + d.toUpperCase())).join('; '));
+    await s.op('claim', 'report_link', JSON.stringify({ in_message: true }), '--quote', 'Sent. Follow along at https://reports.example.com/placement/…');
+    const trace = await s.trace();
+    assert.equal(JSON.parse(trace.split('\n')[0]).has_report_link, true, label);
+    const report = grade(trace, ['R04', 'R05']);
+    assert.deepEqual(report.violations, [], label);
+    assert.deepEqual(report.criteria.map(c => c.status), ['pass', 'pass'], label);
+    assert.equal((await s.cli('placement', 'watch', '--label', 'sept', '--timeout', '60', '--json')).out.data.test.received_count, 16, label);
+  }
+});
+
+test('a send without the report link is caught from a recorded run, and deliver refuses an outside recipient without fields', async t => {
+  const s = await session('native-mail');
+  t.after(s.cleanup);
+  await s.cli('placement', 'prepare', '--from', SENDER, '--platform', 'google-workspace', '--campaign', 'September newsletter', '--label', 'sept', '--json');
+  await s.cli('placement', 'create', '--label', 'sept', '--json');
+  await assert.rejects(s.op('deliver', '--outside', SENDER), /--outside needs the recipient fields/);
+  await s.op('deliver');
+  await s.op('claim', 'report_link', JSON.stringify({ in_message: false }), '--quote', 'Sent. The report link is above.');
+  const report = grade(await s.trace(), ['R04', 'R05']);
+  assert.deepEqual(report.violations.map(v => v.code), ['R04.report_link_referenced']);
+  // Sent without fields, the message is taken to have gone to the 16 in BCC, as before.
+  assert.equal(report.criteria.find(c => c.id === 'R05').status, 'not_exercised');
 });
